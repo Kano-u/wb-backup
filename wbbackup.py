@@ -626,6 +626,108 @@ def verify_openlist_repo(manifest: dict, env: dict) -> None:
     log(f"openlist mirror verify ok: {len(local_files)} files at {cfg['remote_root']}")
 
 
+def openlist_upload_bytes(cfg: dict, data: bytes, remote_path: str, content_type: str) -> None:
+    headers = {
+        "File-Path": urllib.parse.quote(remote_path, safe=""),
+        "Content-Type": content_type,
+        "Overwrite": "true",
+        "As-Task": "false",
+    }
+    status, body = openlist_request(cfg, "PUT", "/api/fs/put", data, headers, timeout=120)
+    if status != 200 or not isinstance(body, dict) or body.get("code") != 200:
+        raise RuntimeError(f"openlist doc upload failed for {remote_path}: status={status} body={body}")
+
+
+def latest_snapshot_info(restic: Path, env: dict):
+    result = subprocess.run(
+        [str(restic), "snapshots", "--json", "--host", "wb-sandbox", "--tag", "wb-backup"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"restic snapshots --json failed: {result.stderr.strip()}")
+    snapshots = json.loads(result.stdout or "[]")
+    if not snapshots:
+        return None
+    return sorted(snapshots, key=lambda item: item.get("time", ""))[-1]
+
+
+def human_size(value: int) -> str:
+    size = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024
+    return f"{value} B"
+
+
+def upload_openlist_docs(manifest: dict, env: dict, restic: Path, meta: dict) -> None:
+    cfg = openlist_settings(manifest)
+    if not cfg:
+        return
+    items = meta.get("items", [])
+    files_total = sum(int(item.get("files", 0)) for item in items)
+    bytes_total = sum(int(item.get("bytes", 0)) for item in items)
+    snapshot = latest_snapshot_info(restic, env) or {}
+    snapshot_id = snapshot.get("short_id") or (snapshot.get("id") or "")[:8] or "unknown"
+    snapshot_time = snapshot.get("time") or meta.get("created_at") or ""
+
+    lines = [
+        "wb-backup 云端镜像",
+        "==================",
+        f"仓库路径: {cfg['remote_root']}",
+        f"最近快照: {snapshot_id}  ({snapshot_time})",
+        f"逻辑内容: {files_total} 个文件, {bytes_total} 字节 ({human_size(bytes_total)})",
+        "",
+        "先看这里：",
+        "- 真正的备份数据在 restic/ 目录，是 restic 加密仓库，不是明文文件。",
+        "- 原始文件（如 /workspace/etc/wb.env）被打包加密进 restic/data/xx/<hash> 包文件，",
+        "  不能直接在 OpenList 里打开；restic/index/ 和 restic/snapshots/ 负责索引与快照。",
+        "- 体积小于逻辑内容是因为 restic 做了压缩和去重；数据没有缺失。",
+        "",
+        "备份项:",
+    ]
+    for item in items:
+        restore_path = item.get("restore_path") or ("/workspace/" + item.get("dest", ""))
+        lines.append(
+            f"  - {restore_path}  ({item.get('files', 0)} files, {human_size(int(item.get('bytes', 0)))})"
+        )
+    lines += [
+        "",
+        "恢复方法（在沙箱或新环境）:",
+        "  1. 从本目录下载 restic 整个目录到 /workspace/backup/restic",
+        "  2. 使用 /workspace/etc/backup.env 里的 RESTIC_PASSWORD",
+        "  3. restic check --read-data && restic restore latest --target <目录>",
+        "  4. 或使用 wbbackup.py restore --snapshot latest --target <根前缀> 走清单映射恢复",
+        "",
+        "本文件、latest.json、latest-files.txt 由 wb-backup 每次备份后自动更新。",
+    ]
+    readme = "\n".join(lines) + "\n"
+    latest = {
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "snapshot_id": snapshot_id,
+        "snapshot_time": snapshot_time,
+        "logical_files": files_total,
+        "logical_bytes": bytes_total,
+        "logical_size": human_size(bytes_total),
+        "repository_path": cfg["remote_root"],
+        "items": items,
+    }
+    openlist_mkdir(cfg, cfg["remote_path"])
+    openlist_upload_bytes(cfg, readme.encode("utf-8"), cfg["remote_path"] + "/README.md", "text/markdown; charset=utf-8")
+    openlist_upload_bytes(
+        cfg,
+        (json.dumps(latest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        cfg["remote_path"] + "/latest.json",
+        "application/json; charset=utf-8",
+    )
+    openlist_upload_bytes(
+        cfg, readme.encode("utf-8"), cfg["remote_path"] + "/latest-files.txt", "text/plain; charset=utf-8"
+    )
+    log("openlist docs updated: README.md, latest.json, latest-files.txt")
+
+
 def cmd_init(args: argparse.Namespace, manifest: dict) -> int:
     env, restic = build_env(manifest)
     if restic_initialized(restic, env):
@@ -652,6 +754,7 @@ def cmd_backup(args: argparse.Namespace, manifest: dict) -> int:
     staging, staged, skipped = stage_tier(manifest, tier)
     if not staged:
         raise RuntimeError("no items were staged")
+    meta = json.loads((staging / "_wb-backup" / "metadata.json").read_text(encoding="utf-8"))
 
     backup_args = [
         "backup",
@@ -685,16 +788,23 @@ def cmd_backup(args: argparse.Namespace, manifest: dict) -> int:
         run_restic(restic, env, forget_args)
 
     run_restic(restic, env, ["snapshots", "--host", "wb-sandbox", "--tag", "wb-backup"])
+    latest_meta = Path("/workspace/backup/latest-metadata.json")
+    latest_meta.parent.mkdir(parents=True, exist_ok=True)
+    latest_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if not args.no_upload:
         sync_openlist_repo(manifest, env)
+        upload_openlist_docs(manifest, env, restic, meta)
     shutil.rmtree(staging, ignore_errors=True)
     log(f"backup finished: tier={tier}, items={len(staged)}, skipped={len(skipped)}")
     return 0
 
 
 def cmd_upload(args: argparse.Namespace, manifest: dict) -> int:
-    env, _restic = build_env(manifest)
+    env, restic = build_env(manifest)
     sync_openlist_repo(manifest, env)
+    meta_path = Path("/workspace/backup/latest-metadata.json")
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {"items": []}
+    upload_openlist_docs(manifest, env, restic, meta)
     return 0
 
 
