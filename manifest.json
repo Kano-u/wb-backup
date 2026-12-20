@@ -20,11 +20,11 @@
   "tiers": {
     "easy": {
       "enabled": true,
-      "description": "Small stateful configs and databases; safe to stage quickly."
+      "description": "Default daily tier: configs, databases, application state and user data."
     },
     "large": {
       "enabled": false,
-      "description": "Desktop home/apps and arbitrary user files; handled later."
+      "description": "Reserved for future very large external data."
     }
   },
   "items": [
@@ -79,6 +79,23 @@
       "dest": "dsh/start-web.sh"
     },
     {
+      "id": "dsh-home",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/root/.dsh",
+      "dest": "root/.dsh",
+      "restore_path": "/root/.dsh",
+      "exclude": ["node_modules"]
+    },
+    {
+      "id": "dsh-wrapper",
+      "tier": "easy",
+      "type": "file",
+      "source": "/usr/local/bin/dsh",
+      "dest": "usr/local/bin/dsh",
+      "restore_path": "/usr/local/bin/dsh"
+    },
+    {
       "id": "wb2api-config",
       "tier": "easy",
       "type": "file",
@@ -97,8 +114,7 @@
       "tier": "easy",
       "type": "dir",
       "source": "/workspace/wb2api/data",
-      "dest": "wb2api/data",
-      "exclude": ["panel-logs", "request-logs"]
+      "dest": "wb2api/data"
     },
     {
       "id": "beszel-data-db",
@@ -185,19 +201,33 @@
       "dest": "easytier/check.sh"
     },
     {
+      "id": "glances-conf",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/glances/glances.conf",
+      "dest": "glances/glances.conf"
+    },
+    {
       "id": "desktop-home",
-      "tier": "large",
+      "tier": "easy",
       "type": "dir",
       "source": "/workspace/desktop/home",
       "dest": "desktop/home",
-      "exclude": [".cache"]
+      "exclude": [".cache", ".config/cloud-browser", ".config/google-chrome", ".config/chromium"]
     },
     {
       "id": "desktop-apps",
-      "tier": "large",
+      "tier": "easy",
       "type": "dir",
       "source": "/workspace/desktop/apps",
       "dest": "desktop/apps"
+    },
+    {
+      "id": "desktop-bin",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/desktop/bin",
+      "dest": "desktop/bin"
     }
   ]
 }

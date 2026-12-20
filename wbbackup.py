@@ -56,12 +56,46 @@ def is_excluded(rel: str, name: str, patterns: list) -> bool:
     return False
 
 
+def is_sqlite_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(16) == b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+
+def default_restore_path(item: dict) -> str:
+    return item.get("restore_path") or "/workspace/" + item["dest"]
+
+
+def tree_stats(path: Path) -> dict:
+    files = 0
+    byte_count = 0
+    links = 0
+    if path.is_symlink():
+        return {"files": 0, "bytes": 0, "links": 1}
+    if path.is_file():
+        return {"files": 1, "bytes": path.stat().st_size, "links": 0}
+    for root, dirs, names in os.walk(path, followlinks=False):
+        root_path = Path(root)
+        for name in list(dirs) + list(names):
+            entry = root_path / name
+            if entry.is_symlink():
+                links += 1
+        for name in names:
+            entry = root_path / name
+            if not entry.is_symlink() and entry.is_file():
+                files += 1
+                byte_count += entry.stat().st_size
+    return {"files": files, "bytes": byte_count, "links": links}
+
+
 def copy_file(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst, follow_symlinks=False)
 
 
-def copy_tree(src: Path, dst: Path, excludes: list) -> None:
+def copy_tree(src: Path, dst: Path, excludes: list, sqlite: bool = False) -> None:
     dst.mkdir(parents=True, exist_ok=True)
     for root, dirs, files in os.walk(src, followlinks=False):
         root_path = Path(root)
@@ -95,6 +129,13 @@ def copy_tree(src: Path, dst: Path, excludes: list) -> None:
                     dst_file.unlink()
                 os.symlink(os.readlink(src_file), dst_file)
             elif src_file.is_file():
+                if sqlite and is_sqlite_file(src_file):
+                    try:
+                        sqlite_backup(src_file, dst_file)
+                        shutil.copystat(src_file, dst_file)
+                        continue
+                    except Exception as exc:  # noqa: BLE001 - fall back to a raw copy
+                        log(f"warning: sqlite backup failed for {src_file}: {exc}; copying raw")
                 shutil.copy2(src_file, dst_file)
 
 
@@ -125,6 +166,7 @@ def stage_tier(manifest: dict, tier: str) -> tuple[Path, list, list]:
 
     staged = []
     skipped = []
+    meta_items = []
     for item in manifest.get("items", []):
         if item.get("tier") != tier:
             continue
@@ -139,13 +181,25 @@ def stage_tier(manifest: dict, tier: str) -> tuple[Path, list, list]:
             if kind == "file":
                 copy_file(src, dst)
             elif kind == "dir":
-                copy_tree(src, dst, item.get("exclude", []))
+                copy_tree(src, dst, item.get("exclude", []), bool(item.get("sqlite", False)))
             elif kind == "sqlite":
                 sqlite_backup(src, dst)
             else:
                 raise ValueError(f"unsupported item type: {kind}")
         except Exception as exc:  # noqa: BLE001 - report the item that failed
             raise RuntimeError(f"staging item {item['id']} failed: {exc}") from exc
+        stats = tree_stats(dst)
+        meta_items.append(
+            {
+                "id": item["id"],
+                "dest": item["dest"],
+                "type": kind,
+                "restore_path": default_restore_path(item),
+                "files": stats["files"],
+                "bytes": stats["bytes"],
+                "links": stats["links"],
+            }
+        )
         staged.append(item["id"])
 
     meta_dir = staging / "_wb-backup"
@@ -157,6 +211,7 @@ def stage_tier(manifest: dict, tier: str) -> tuple[Path, list, list]:
         "host": os.uname().nodename if hasattr(os, "uname") else "",
         "staged": staged,
         "skipped": skipped,
+        "items": meta_items,
     }
     (meta_dir / "metadata.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -227,7 +282,6 @@ def cmd_backup(args: argparse.Namespace, manifest: dict) -> int:
     if not staged:
         raise RuntimeError("no items were staged")
 
-    tags = ["wb-backup", f"tier:{tier}"]
     backup_args = [
         "backup",
         "--host",
@@ -270,32 +324,107 @@ def cmd_snapshots(args: argparse.Namespace, manifest: dict) -> int:
     return run_restic(restic, env, ["snapshots", "--host", "wb-sandbox", "--tag", "wb-backup"])
 
 
-def cmd_restore(args: argparse.Namespace, manifest: dict) -> int:
-    env, restic = build_env(manifest)
-    target = Path(args.target).resolve()
-    if target.exists() and any(target.iterdir()):
-        raise RuntimeError(f"restore target is not empty: {target}")
+def restore_snapshot(manifest: dict, env: dict, restic: Path, snapshot: str, root_prefix: Path) -> tuple[dict, Path]:
+    root = root_prefix.resolve()
+    if root.exists() and any(root.iterdir()):
+        raise RuntimeError(f"restore target is not empty: {root}")
+    root.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="wb-restore-"))
     try:
-        run_restic(restic, env, ["restore", args.snapshot, "--target", str(tmp)])
+        run_restic(restic, env, ["restore", snapshot, "--target", str(tmp)])
         candidates = list(tmp.glob("**/workspace/backup/staging/current"))
         if not candidates:
             raise RuntimeError("restored snapshot does not contain the expected staging tree")
-        source = candidates[0]
-        target.mkdir(parents=True, exist_ok=True)
-        for child in source.iterdir():
-            if child.name == "_wb-backup":
+        current = candidates[0]
+        meta_path = current / "_wb-backup" / "metadata.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {"items": []}
+        meta_by_id = {entry["id"]: entry for entry in meta.get("items", [])}
+        restored = []
+        for item in manifest.get("items", []):
+            item_id = item["id"]
+            if meta_by_id and item_id not in meta_by_id:
                 continue
-            destination = target / child.name
-            if destination.exists():
-                raise RuntimeError(f"refusing to overwrite existing path: {destination}")
-            if child.is_dir() and not child.is_symlink():
-                shutil.copytree(child, destination, symlinks=True, copy_function=shutil.copy2)
-            elif child.is_symlink():
-                os.symlink(os.readlink(child), destination)
+            staged = current / item["dest"]
+            if not staged.exists() and not staged.is_symlink():
+                if meta_by_id:
+                    raise RuntimeError(f"snapshot is missing manifest item {item_id}: {staged}")
+                continue
+            destination = root / default_restore_path(item).lstrip("/")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if staged.is_dir() and not staged.is_symlink():
+                copy_tree(staged, destination, [])
+            elif staged.is_symlink():
+                if destination.exists() or destination.is_symlink():
+                    destination.unlink()
+                os.symlink(os.readlink(staged), destination)
             else:
-                shutil.copy2(child, destination, follow_symlinks=False)
-        log(f"restored {args.snapshot} into {target}")
+                copy_file(staged, destination)
+            restored.append(item_id)
+        meta["restored"] = restored
+        return meta, root
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_restore(args: argparse.Namespace, manifest: dict) -> int:
+    env, restic = build_env(manifest)
+    meta, root = restore_snapshot(manifest, env, restic, args.snapshot, Path(args.target))
+    log(f"restored {args.snapshot} into {root} ({len(meta.get('restored', []))} items)")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace, manifest: dict) -> int:
+    env, restic = build_env(manifest)
+    tmp = Path(tempfile.mkdtemp(prefix="wb-verify-"))
+    try:
+        meta, root = restore_snapshot(manifest, env, restic, args.snapshot, tmp)
+        check_args = ["check"]
+        if args.read_data:
+            check_args.append("--read-data")
+        run_restic(restic, env, check_args)
+        items_by_id = {item["id"]: item for item in manifest.get("items", [])}
+        failures = []
+        sqlite_checked = 0
+        for meta_item in meta.get("items", []):
+            item = items_by_id.get(meta_item["id"])
+            if not item:
+                failures.append(f"item {meta_item['id']} is no longer in manifest")
+                continue
+            actual = root / default_restore_path(item).lstrip("/")
+            if not actual.exists() and not actual.is_symlink():
+                failures.append(f"missing restored path for {item['id']}: {actual}")
+                continue
+            stats = tree_stats(actual)
+            for key in ("files", "bytes", "links"):
+                if stats[key] != meta_item.get(key, 0):
+                    failures.append(
+                        f"{item['id']} {key} mismatch: expected {meta_item.get(key, 0)}, got {stats[key]}"
+                    )
+            if item.get("type") == "sqlite" or item.get("sqlite"):
+                candidates = [actual] if actual.is_file() else list(actual.rglob("*"))
+                for candidate in candidates:
+                    if candidate.is_symlink() or not candidate.is_file():
+                        continue
+                    if not is_sqlite_file(candidate):
+                        continue
+                    try:
+                        conn = sqlite3.connect(f"file:{candidate}?mode=ro", uri=True)
+                        try:
+                            result = conn.execute("pragma integrity_check").fetchone()[0]
+                        finally:
+                            conn.close()
+                    except Exception as exc:  # noqa: BLE001 - report corrupt/unreadable DBs
+                        failures.append(f"sqlite open failed for {candidate}: {exc}")
+                        continue
+                    if result != "ok":
+                        failures.append(f"sqlite integrity_check failed for {candidate}: {result}")
+                    sqlite_checked += 1
+        if failures:
+            raise RuntimeError("verification failed:\n" + "\n".join(failures))
+        log(
+            f"verify ok: {len(meta.get('items', []))} items, {sqlite_checked} sqlite db(s), "
+            f"snapshot={args.snapshot}"
+        )
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -312,9 +441,12 @@ def main(argv=None) -> int:
     p_backup.add_argument("--no-forget", action="store_true", help="skip retention/prune")
     p_backup.add_argument("--no-prune", action="store_true", help="forget but do not prune")
     sub.add_parser("snapshots", help="list wb-backup snapshots")
-    p_restore = sub.add_parser("restore", help="restore a snapshot into an empty directory")
+    p_restore = sub.add_parser("restore", help="restore a snapshot into an empty root prefix")
     p_restore.add_argument("--snapshot", default="latest")
-    p_restore.add_argument("--target", required=True, help="destination directory for restored /workspace tree")
+    p_restore.add_argument("--target", required=True, help="root prefix; workspace restores to TARGET/workspace/...")
+    p_verify = sub.add_parser("verify", help="restore to a temp root and verify every manifest item")
+    p_verify.add_argument("--snapshot", default="latest")
+    p_verify.add_argument("--read-data", action="store_true", help="run restic check --read-data")
 
     args = parser.parse_args(argv)
     manifest = load_manifest(Path(args.manifest))
@@ -323,6 +455,7 @@ def main(argv=None) -> int:
         "backup": cmd_backup,
         "snapshots": cmd_snapshots,
         "restore": cmd_restore,
+        "verify": cmd_verify,
     }
     try:
         return handlers[args.command](args, manifest)
