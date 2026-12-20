@@ -11,12 +11,16 @@ import argparse
 import fnmatch
 import json
 import os
+import posixpath
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -255,6 +259,373 @@ def restic_initialized(restic: Path, env: dict) -> bool:
     return result.returncode == 0
 
 
+def openlist_settings(manifest: dict):
+    cfg = manifest.get("openlist") or {}
+    if not cfg.get("enabled"):
+        return None
+    token_key = cfg.get("token_key", "OPENLIST_ADMIN_TOKEN")
+    token = load_env_file(Path(cfg["token_env_file"])).get(token_key) or os.environ.get(token_key)
+    if not token:
+        raise RuntimeError(f"openlist token {token_key} is not set in {cfg['token_env_file']}")
+    base = cfg["base_url"].rstrip("/")
+    remote_path = (cfg.get("remote_path") or "/").rstrip("/") or "/"
+    subdir = (cfg.get("mirror_subdir") or "").strip("/")
+    remote_root = remote_path + ("/" + subdir if subdir else "")
+    return {
+        "base": base,
+        "token": token,
+        "remote_root": remote_root,
+        "remote_path": remote_path,
+        "chunk_size": max(1, int(cfg.get("chunk_size_mb", 10))) * 1024 * 1024,
+        "timeout": float(cfg.get("timeout_seconds", 1800)),
+    }
+
+
+def openlist_request(cfg: dict, method: str, path: str, data=None, headers=None, timeout=120):
+    url = cfg["base"] + path
+    req_headers = {"Authorization": cfg["token"]}
+    if headers:
+        req_headers.update(headers)
+    if data is not None and not isinstance(data, (bytes, bytearray)):
+        data = json.dumps(data).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            try:
+                return resp.status, json.loads(raw.decode("utf-8")) if raw else None
+            except json.JSONDecodeError:
+                return resp.status, raw.decode("utf-8", "replace")[:300]
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            return exc.code, json.loads(raw.decode("utf-8")) if raw else None
+        except json.JSONDecodeError:
+            return exc.code, raw.decode("utf-8", "replace")[:300]
+    except Exception as exc:  # noqa: BLE001 - returned to retry/error paths
+        return None, str(exc)
+
+
+def openlist_list(cfg: dict, path: str):
+    items = []
+    page = 1
+    while True:
+        status, body = openlist_request(
+            cfg,
+            "POST",
+            "/api/fs/list",
+            {"path": path, "page": page, "per_page": 200, "refresh": True},
+            timeout=60,
+        )
+        if not isinstance(body, dict) or body.get("code") != 200:
+            if page == 1:
+                return None
+            raise RuntimeError(f"openlist list failed for {path} page {page}: status={status} body={body}")
+        data = body.get("data") or {}
+        content = data.get("content") or []
+        items.extend(content)
+        total = int(data.get("total") or len(items))
+        if len(items) >= total or not content:
+            break
+        page += 1
+    return items
+
+
+def openlist_mkdir(cfg: dict, path: str) -> None:
+    status, body = openlist_request(cfg, "POST", "/api/fs/mkdir", {"path": path}, timeout=60)
+    if isinstance(body, dict) and body.get("code") == 200:
+        return
+    if openlist_list(cfg, path) is not None:
+        return
+    raise RuntimeError(f"openlist mkdir failed for {path}: status={status} body={body}")
+
+
+def openlist_scan(cfg: dict):
+    files = {}
+    dirs = set()
+
+    def walk(path: str, rel: str) -> bool:
+        entries = openlist_list(cfg, path)
+        if entries is None:
+            return False
+        dirs.add(rel)
+        for entry in entries:
+            name = entry.get("name")
+            if not name:
+                continue
+            child_rel = f"{rel}/{name}" if rel else name
+            if entry.get("is_dir"):
+                walk(path.rstrip("/") + "/" + name, child_rel)
+            else:
+                files[child_rel] = int(entry.get("size") or 0)
+        return True
+
+    exists = walk(cfg["remote_root"], "")
+    return files, dirs, exists
+
+
+def local_repo_files(repo_path: Path) -> dict:
+    if not repo_path.is_dir():
+        raise RuntimeError(f"restic repository directory not found: {repo_path}")
+    files = {}
+    for path in repo_path.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = path.relative_to(repo_path).as_posix()
+        if rel == "locks" or rel.startswith("locks/"):
+            continue
+        files[rel] = path
+    return files
+
+
+def upload_priority(rel: str) -> int:
+    if rel == "config":
+        return 0
+    if rel.startswith("keys/"):
+        return 1
+    if rel.startswith("data/"):
+        return 2
+    if rel.startswith("index/"):
+        return 3
+    if rel.startswith("snapshots/"):
+        return 4
+    return 5
+
+
+def openlist_upload_stream(cfg: dict, local_path: Path, remote_path: str) -> None:
+    headers = {
+        "File-Path": urllib.parse.quote(remote_path, safe=""),
+        "Content-Type": "application/octet-stream",
+        "Overwrite": "true",
+        "As-Task": "false",
+    }
+    data = local_path.read_bytes()
+    status, body = openlist_request(
+        cfg, "PUT", "/api/fs/put", data, headers, timeout=max(120, cfg["timeout"])
+    )
+    if status != 200 or not isinstance(body, dict) or body.get("code") != 200:
+        raise RuntimeError(f"openlist stream upload failed for {remote_path}: status={status} body={body}")
+
+
+def openlist_multipart_status(cfg: dict, upload_id: str):
+    status, body = openlist_request(
+        cfg,
+        "GET",
+        "/api/fs/multipart/status?upload_id=" + urllib.parse.quote(upload_id),
+        None,
+        {},
+        timeout=60,
+    )
+    return status, body
+
+
+def openlist_upload_multipart(cfg: dict, local_path: Path, remote_path: str) -> None:
+    size = local_path.stat().st_size
+    init_headers = {
+        "File-Path": urllib.parse.quote(remote_path, safe=""),
+        "X-File-Size": str(size),
+        "X-Chunk-Size": str(cfg["chunk_size"]),
+        "Content-Type": "application/octet-stream",
+        "Last-Modified": str(int(local_path.stat().st_mtime * 1000)),
+        "Overwrite": "true",
+    }
+    status, body = openlist_request(
+        cfg, "POST", "/api/fs/multipart/init", None, init_headers, timeout=120
+    )
+    if not isinstance(body, dict) or body.get("code") != 200:
+        raise RuntimeError(f"openlist multipart init failed for {remote_path}: status={status} body={body}")
+    data = body.get("data") or {}
+    upload_id = data.get("upload_id")
+    if not upload_id:
+        raise RuntimeError(f"openlist multipart init returned no upload_id for {remote_path}: {body}")
+    if data.get("state") == "completed":
+        return
+    chunk_size = int(data.get("chunk_size") or cfg["chunk_size"])
+    total_chunks = int(data.get("total_chunks") or ((size + chunk_size - 1) // chunk_size))
+    received = set()
+    for item in data.get("received") or []:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            for index in range(int(item[0]), int(item[1]) + 1):
+                received.add(index)
+
+    with local_path.open("rb") as fh:
+        for index in range(total_chunks):
+            if index in received:
+                continue
+            fh.seek(index * chunk_size)
+            chunk = fh.read(min(chunk_size, size - index * chunk_size))
+            attempts = 0
+            while True:
+                status, body = openlist_request(
+                    cfg,
+                    "PUT",
+                    "/api/fs/multipart/chunk",
+                    chunk,
+                    {
+                        "X-Upload-Id": upload_id,
+                        "X-Chunk-Index": str(index),
+                        "Content-Type": "application/octet-stream",
+                    },
+                    timeout=max(120, cfg["timeout"]),
+                )
+                code = body.get("code") if isinstance(body, dict) else None
+                if status == 200 and code == 200:
+                    state = (body.get("data") or {}).get("state") if isinstance(body.get("data"), dict) else None
+                    if state == "completed":
+                        return
+                    break
+                if code in (409, 429) or status in (409, 429) or status is None:
+                    attempts += 1
+                    if attempts > 60:
+                        raise RuntimeError(f"multipart chunk {index} stalled for {remote_path}: {body}")
+                    _, status_body = openlist_multipart_status(cfg, upload_id)
+                    if isinstance(status_body, dict):
+                        if status_body.get("code") == 404:
+                            return
+                        if status_body.get("code") == 200:
+                            sdata = status_body.get("data") or {}
+                            if sdata.get("state") == "completed":
+                                return
+                            if str(sdata.get("state", "")).startswith("failed"):
+                                raise RuntimeError(
+                                    f"multipart upload failed for {remote_path}: {sdata.get('error') or sdata.get('state')}"
+                                )
+                            present = set()
+                            for item in sdata.get("received") or []:
+                                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                                    for idx in range(int(item[0]), int(item[1]) + 1):
+                                        present.add(idx)
+                            if index in present:
+                                break
+                    time.sleep(min(1.0 * attempts, 5.0))
+                    continue
+                raise RuntimeError(
+                    f"multipart chunk {index} failed for {remote_path}: status={status} body={body}"
+                )
+
+    status, body = openlist_request(
+        cfg, "POST", "/api/fs/multipart/complete", None, {"X-Upload-Id": upload_id}, timeout=max(120, cfg["timeout"])
+    )
+    if isinstance(body, dict) and body.get("code") == 200:
+        sdata = body.get("data") or {}
+        if sdata.get("state") in (None, "", "completed"):
+            return
+
+    deadline = time.time() + cfg["timeout"]
+    while time.time() < deadline:
+        _, status_body = openlist_multipart_status(cfg, upload_id)
+        if isinstance(status_body, dict):
+            if status_body.get("code") == 404:
+                return
+            if status_body.get("code") == 200:
+                sdata = status_body.get("data") or {}
+                state = str(sdata.get("state", ""))
+                if state == "completed":
+                    return
+                if state.startswith("failed"):
+                    raise RuntimeError(
+                        f"multipart upload failed for {remote_path}: {sdata.get('error') or state}"
+                    )
+        time.sleep(2)
+    raise RuntimeError(f"multipart upload timed out for {remote_path}")
+
+
+def sync_openlist_repo(manifest: dict, env: dict):
+    cfg = openlist_settings(manifest)
+    if not cfg:
+        return None
+    repo_path = Path(env["RESTIC_REPOSITORY"])
+    local_files = local_repo_files(repo_path)
+    openlist_mkdir(cfg, cfg["remote_path"])
+    remote_files, remote_dirs, exists = openlist_scan(cfg)
+    needed_dirs = set()
+    for rel in local_files:
+        parent = posixpath.dirname(rel)
+        while parent:
+            needed_dirs.add(parent)
+            parent = posixpath.dirname(parent)
+    if not exists:
+        openlist_mkdir(cfg, cfg["remote_root"])
+        remote_dirs.add("")
+    for rel_dir in sorted(needed_dirs, key=lambda value: (value.count("/"), value)):
+        if rel_dir in remote_dirs:
+            continue
+        openlist_mkdir(cfg, cfg["remote_root"] + "/" + rel_dir)
+        remote_dirs.add(rel_dir)
+
+    uploaded = []
+    uploaded_bytes = 0
+    skipped = 0
+    for rel in sorted(local_files, key=lambda value: (upload_priority(value), value)):
+        local_path = local_files[rel]
+        size = local_path.stat().st_size
+        if remote_files.get(rel) == size:
+            skipped += 1
+            continue
+        remote_file = cfg["remote_root"] + "/" + rel
+        if size > 1024 * 1024:
+            openlist_upload_multipart(cfg, local_path, remote_file)
+        else:
+            openlist_upload_stream(cfg, local_path, remote_file)
+        uploaded.append(rel)
+        uploaded_bytes += size
+        log(f"openlist upload {rel} ({size} bytes)")
+
+    extra = sorted(set(remote_files) - set(local_files))
+    deleted = 0
+    if extra:
+        groups = {}
+        for rel in extra:
+            parent = posixpath.dirname(rel)
+            remote_dir = cfg["remote_root"] + ("/" + parent if parent else "")
+            groups.setdefault(remote_dir, []).append(posixpath.basename(rel))
+        for remote_dir, names in groups.items():
+            status, body = openlist_request(
+                cfg, "POST", "/api/fs/remove", {"dir": remote_dir, "names": names}, timeout=120
+            )
+            if not isinstance(body, dict) or body.get("code") != 200:
+                raise RuntimeError(f"openlist remove failed in {remote_dir}: status={status} body={body}")
+            deleted += len(names)
+        log(f"openlist removed {deleted} obsolete file(s)")
+
+    remote_files_after, _, exists_after = openlist_scan(cfg)
+    if not exists_after:
+        raise RuntimeError(f"openlist mirror missing after upload: {cfg['remote_root']}")
+    bad = []
+    for rel, local_path in local_files.items():
+        if remote_files_after.get(rel) != local_path.stat().st_size:
+            bad.append(rel)
+    if bad:
+        raise RuntimeError("openlist mirror incomplete: " + ", ".join(bad[:10]))
+    summary = {
+        "remote_root": cfg["remote_root"],
+        "files": len(local_files),
+        "uploaded": len(uploaded),
+        "skipped": skipped,
+        "deleted": len(extra),
+        "bytes_uploaded": uploaded_bytes,
+    }
+    log(f"openlist mirror ok: {summary}")
+    return summary
+
+
+def verify_openlist_repo(manifest: dict, env: dict) -> None:
+    cfg = openlist_settings(manifest)
+    if not cfg:
+        log("openlist disabled; skipping remote verification")
+        return
+    local_files = local_repo_files(Path(env["RESTIC_REPOSITORY"]))
+    remote_files, _, exists = openlist_scan(cfg)
+    if not exists:
+        raise RuntimeError(f"openlist mirror not found: {cfg['remote_root']}")
+    missing = [rel for rel, path in local_files.items() if remote_files.get(rel) != path.stat().st_size]
+    extra = sorted(set(remote_files) - set(local_files))
+    if missing or extra:
+        raise RuntimeError(f"openlist mirror mismatch: missing_or_size={missing[:10]} extra={extra[:10]}")
+    log(f"openlist mirror verify ok: {len(local_files)} files at {cfg['remote_root']}")
+
+
 def cmd_init(args: argparse.Namespace, manifest: dict) -> int:
     env, restic = build_env(manifest)
     if restic_initialized(restic, env):
@@ -314,8 +685,16 @@ def cmd_backup(args: argparse.Namespace, manifest: dict) -> int:
         run_restic(restic, env, forget_args)
 
     run_restic(restic, env, ["snapshots", "--host", "wb-sandbox", "--tag", "wb-backup"])
+    if not args.no_upload:
+        sync_openlist_repo(manifest, env)
     shutil.rmtree(staging, ignore_errors=True)
     log(f"backup finished: tier={tier}, items={len(staged)}, skipped={len(skipped)}")
+    return 0
+
+
+def cmd_upload(args: argparse.Namespace, manifest: dict) -> int:
+    env, _restic = build_env(manifest)
+    sync_openlist_repo(manifest, env)
     return 0
 
 
@@ -421,6 +800,8 @@ def cmd_verify(args: argparse.Namespace, manifest: dict) -> int:
                     sqlite_checked += 1
         if failures:
             raise RuntimeError("verification failed:\n" + "\n".join(failures))
+        if args.remote:
+            verify_openlist_repo(manifest, env)
         log(
             f"verify ok: {len(meta.get('items', []))} items, {sqlite_checked} sqlite db(s), "
             f"snapshot={args.snapshot}"
@@ -440,6 +821,8 @@ def main(argv=None) -> int:
     p_backup.add_argument("--tier", default="easy", help="tier to back up (default: easy)")
     p_backup.add_argument("--no-forget", action="store_true", help="skip retention/prune")
     p_backup.add_argument("--no-prune", action="store_true", help="forget but do not prune")
+    p_backup.add_argument("--no-upload", action="store_true", help="skip OpenList mirror upload")
+    sub.add_parser("upload", help="sync the restic repository to OpenList")
     sub.add_parser("snapshots", help="list wb-backup snapshots")
     p_restore = sub.add_parser("restore", help="restore a snapshot into an empty root prefix")
     p_restore.add_argument("--snapshot", default="latest")
@@ -447,12 +830,14 @@ def main(argv=None) -> int:
     p_verify = sub.add_parser("verify", help="restore to a temp root and verify every manifest item")
     p_verify.add_argument("--snapshot", default="latest")
     p_verify.add_argument("--read-data", action="store_true", help="run restic check --read-data")
+    p_verify.add_argument("--remote", action="store_true", help="also verify the OpenList repo mirror")
 
     args = parser.parse_args(argv)
     manifest = load_manifest(Path(args.manifest))
     handlers = {
         "init": cmd_init,
         "backup": cmd_backup,
+        "upload": cmd_upload,
         "snapshots": cmd_snapshots,
         "restore": cmd_restore,
         "verify": cmd_verify,

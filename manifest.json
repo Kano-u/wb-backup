@@ -12,6 +12,16 @@
     "staging_dir": "/workspace/backup/staging/current",
     "cache_dir": "/workspace/backup/restic-cache"
   },
+  "openlist": {
+    "enabled": true,
+    "base_url": "http://127.0.0.1:5244/openlist",
+    "token_env_file": "/workspace/etc/wb.env",
+    "token_key": "OPENLIST_ADMIN_TOKEN",
+    "remote_path": "/移动云/wb-backup",
+    "mirror_subdir": "restic",
+    "chunk_size_mb": 10,
+    "timeout_seconds": 1800
+  },
   "retention": {
     "daily": 7,
     "weekly": 4,
