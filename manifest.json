@@ -238,6 +238,34 @@
       "type": "dir",
       "source": "/workspace/desktop/bin",
       "dest": "desktop/bin"
+    },
+    {
+      "id": "weress-config",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/we-mp-rss/config.yaml",
+      "dest": "we-mp-rss/config.yaml"
+    },
+    {
+      "id": "weress-db",
+      "tier": "easy",
+      "type": "sqlite",
+      "source": "/workspace/we-mp-rss/data/db.db",
+      "dest": "we-mp-rss/data/db.db"
+    },
+    {
+      "id": "weress-wxlic",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/we-mp-rss/data/wx.lic",
+      "dest": "we-mp-rss/data/wx.lic"
+    },
+    {
+      "id": "weress-files",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/we-mp-rss/data/files",
+      "dest": "we-mp-rss/data/files"
     }
   ]
 }
