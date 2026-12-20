@@ -266,6 +266,34 @@
       "type": "dir",
       "source": "/workspace/we-mp-rss/data/files",
       "dest": "we-mp-rss/data/files"
+    },
+    {
+      "id": "rustdesk-config",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/rustdesk/home/.config/rustdesk",
+      "dest": "rustdesk/home/.config/rustdesk"
+    },
+    {
+      "id": "rustdesk-server-db",
+      "tier": "easy",
+      "type": "sqlite",
+      "source": "/workspace/rustdesk-server/data/db_v2.sqlite3",
+      "dest": "rustdesk-server/data/db_v2.sqlite3"
+    },
+    {
+      "id": "rustdesk-server-key",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/rustdesk-server/data/id_ed25519",
+      "dest": "rustdesk-server/data/id_ed25519"
+    },
+    {
+      "id": "rustdesk-server-pub",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/rustdesk-server/data/id_ed25519.pub",
+      "dest": "rustdesk-server/data/id_ed25519.pub"
     }
   ]
 }

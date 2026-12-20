@@ -16,7 +16,7 @@ WorkBuddy 沙箱的数据备份：**restic 作为备份引擎**，本目录只�
 - 实际文件路径来自 `/workspace/backup/staging/current`，快照内保留原 `/workspace` 相对结构；
 - `restore` 的 `--target` 是一个根前缀：`/workspace` 下内容恢复到 `TARGET/workspace/...`，`/root/.dsh` 恢复到 `TARGET/root/.dsh`；
 - `verify` 会把最新快照恢复到临时目录，逐项核对文件数/字节数并检查 SQLite 完整性；加 `--remote` 还会核对 OpenList 仓库镜像的文件列表和大小；
-- 不备份二进制、venv、node_modules、构建产物、日志缓存；这些应能重新安装或构建；
+- 不备份二进制、venv、node_modules、构建产物、日志缓存；这些应能重新安装或构建（RustDesk 服务端只备份 `data/` 下的密钥与数据库，不备份 `hbbs`/`hbbr` 和构建目录；Apollo 中转只随 `etc` 与 `workbuddy-exec` 备份配置和脚本，不备份 wstunnel 二进制与日志）；
 - OpenList 上传作为备份后的同步步骤：镜像的是已加密的 restic 仓库（`/移动云/wb-backup/restic`），使用 `/api/fs/multipart/*` 分片上传并支持断点续传/重试，删除本地 prune 掉的远端旧文件；
 - OpenList 的 WebDAV 使用用户名/密码 Basic 认证，而原生 API 直接复用 `/workspace/etc/wb.env` 中的 `OPENLIST_ADMIN_TOKEN`，并支持分片断点续传，所以使用 API 而不是 WebDAV。
 
