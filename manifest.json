@@ -1,0 +1,203 @@
+{
+  "schema": 1,
+  "name": "wb-backup",
+  "schedule": {
+    "time": "03:30",
+    "timezone": "Asia/Shanghai",
+    "tier": "easy"
+  },
+  "repository": {
+    "path": "/workspace/backup/restic",
+    "env_file": "/workspace/etc/backup.env",
+    "staging_dir": "/workspace/backup/staging/current",
+    "cache_dir": "/workspace/backup/restic-cache"
+  },
+  "retention": {
+    "daily": 7,
+    "weekly": 4,
+    "monthly": 3
+  },
+  "tiers": {
+    "easy": {
+      "enabled": true,
+      "description": "Small stateful configs and databases; safe to stage quickly."
+    },
+    "large": {
+      "enabled": false,
+      "description": "Desktop home/apps and arbitrary user files; handled later."
+    }
+  },
+  "items": [
+    {
+      "id": "etc",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/etc",
+      "dest": "etc"
+    },
+    {
+      "id": "workbuddy-exec",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/workbuddy-exec",
+      "dest": "workbuddy-exec",
+      "exclude": [".git"]
+    },
+    {
+      "id": "cloudstudio-app",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/.cloudstudio",
+      "dest": ".cloudstudio"
+    },
+    {
+      "id": "dsh-skills",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/.dsh",
+      "dest": ".dsh"
+    },
+    {
+      "id": "dsh-plugins",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/插件",
+      "dest": "插件"
+    },
+    {
+      "id": "dsh-patch",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/dsh/patch.yml",
+      "dest": "dsh/patch.yml"
+    },
+    {
+      "id": "dsh-start-web",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/dsh/start-web.sh",
+      "dest": "dsh/start-web.sh"
+    },
+    {
+      "id": "wb2api-config",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/wb2api/config.json",
+      "dest": "wb2api/config.json"
+    },
+    {
+      "id": "wb2api-auths",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/wb2api/auths",
+      "dest": "wb2api/auths"
+    },
+    {
+      "id": "wb2api-data",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/wb2api/data",
+      "dest": "wb2api/data",
+      "exclude": ["panel-logs", "request-logs"]
+    },
+    {
+      "id": "beszel-data-db",
+      "tier": "easy",
+      "type": "sqlite",
+      "source": "/workspace/beszel/beszel_data/data.db",
+      "dest": "beszel/beszel_data/data.db"
+    },
+    {
+      "id": "beszel-aux-db",
+      "tier": "easy",
+      "type": "sqlite",
+      "source": "/workspace/beszel/beszel_data/auxiliary.db",
+      "dest": "beszel/beszel_data/auxiliary.db"
+    },
+    {
+      "id": "beszel-key",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/beszel/beszel_data/id_ed25519",
+      "dest": "beszel/beszel_data/id_ed25519"
+    },
+    {
+      "id": "beszel-agent-fingerprint",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/beszel/agent_data/fingerprint",
+      "dest": "beszel/agent_data/fingerprint"
+    },
+    {
+      "id": "homepage-config",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/homepage/config",
+      "dest": "homepage/config"
+    },
+    {
+      "id": "filebrowser-config",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/filebrowser/config.yaml",
+      "dest": "filebrowser/config.yaml"
+    },
+    {
+      "id": "filebrowser-db",
+      "tier": "easy",
+      "type": "sqlite",
+      "source": "/workspace/filebrowser/data/filebrowser.sqlite",
+      "dest": "filebrowser/data/filebrowser.sqlite"
+    },
+    {
+      "id": "openlist-config",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/openlist/data/config.json",
+      "dest": "openlist/data/config.json"
+    },
+    {
+      "id": "openlist-db",
+      "tier": "easy",
+      "type": "sqlite",
+      "source": "/workspace/openlist/data/data.db",
+      "dest": "openlist/data/data.db"
+    },
+    {
+      "id": "easytier-config",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/easytier/config.toml",
+      "dest": "easytier/config.toml"
+    },
+    {
+      "id": "easytier-start",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/easytier/start.sh",
+      "dest": "easytier/start.sh"
+    },
+    {
+      "id": "easytier-check",
+      "tier": "easy",
+      "type": "file",
+      "source": "/workspace/easytier/check.sh",
+      "dest": "easytier/check.sh"
+    },
+    {
+      "id": "desktop-home",
+      "tier": "large",
+      "type": "dir",
+      "source": "/workspace/desktop/home",
+      "dest": "desktop/home",
+      "exclude": [".cache"]
+    },
+    {
+      "id": "desktop-apps",
+      "tier": "large",
+      "type": "dir",
+      "source": "/workspace/desktop/apps",
+      "dest": "desktop/apps"
+    }
+  ]
+}
