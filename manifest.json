@@ -294,6 +294,14 @@
       "type": "file",
       "source": "/workspace/rustdesk-server/data/id_ed25519.pub",
       "dest": "rustdesk-server/data/id_ed25519.pub"
+    },
+    {
+      "id": "root-0",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/root/0",
+      "dest": "root/0",
+      "restore_path": "/root/0"
     }
   ]
 }
