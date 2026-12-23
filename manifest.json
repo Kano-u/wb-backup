@@ -268,6 +268,21 @@
       "dest": "we-mp-rss/data/files"
     },
     {
+      "id": "pi-web-agent",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/pi-web/agent",
+      "dest": "pi-web/agent",
+      "exclude": ["pi-web-run"]
+    },
+    {
+      "id": "pi-web-home",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/pi-web/home",
+      "dest": "pi-web/home"
+    },
+    {
       "id": "rustdesk-config",
       "tier": "easy",
       "type": "dir",
