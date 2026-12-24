@@ -283,6 +283,13 @@
       "dest": "pi-web/home"
     },
     {
+      "id": "magpie-config",
+      "tier": "easy",
+      "type": "dir",
+      "source": "/workspace/magpie/config",
+      "dest": "magpie/config"
+    },
+    {
       "id": "rustdesk-config",
       "tier": "easy",
       "type": "dir",
